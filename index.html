@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>烟幕干扰弹 · 态势 3D 图</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0a0e17; color: #cfd8ff;
+    font: 13px/1.5 "Microsoft YaHei", system-ui, sans-serif; overflow: hidden; }
+  #wrap { position: absolute; inset: 0; }
+  canvas { display: block; }
+  #divider { position: fixed; left: 50%; top: 0; bottom: 0; width: 1px;
+    background: rgba(120,150,255,.25); pointer-events: none; }
+  #hud { position: fixed; left: 14px; top: 12px; pointer-events: none; }
+  #hud b { color: #fff; }
+  #hudR { position: fixed; left: calc(50% + 14px); top: 12px; pointer-events: none; }
+  #hudR b { color: #ffd166; }
+  #panel { position: fixed; right: 14px; top: 12px; width: 290px; padding: 12px 14px;
+    background: rgba(12,18,32,.86); border: 1px solid rgba(120,150,255,.25);
+    border-radius: 10px; }
+  #panel h3 { margin: 0 0 6px; font-size: 12px; color: #9fb4e6; font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  td { padding: 1px 0; }
+  td:last-child { text-align: right; font-family: Consolas, monospace; color: #dfe8ff; }
+  .m { color: #ff6b6b; } .u { color: #6bb5ff; } .dim { color: #7d90b8; }
+  #timebar { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
+    width: min(700px, 80vw); padding: 9px 16px; background: rgba(12,18,32,.88);
+    border: 1px solid rgba(120,150,255,.25); border-radius: 10px; }
+  .row { display: flex; align-items: center; gap: 12px; }
+  input[type=range] { flex: 1; accent-color: #6bb5ff; }
+  #tval { width: 74px; text-align: right; font-family: Consolas, monospace; color: #fff; }
+  button { background: rgba(90,130,255,.18); color: #cfe0ff; border: 1px solid rgba(120,150,255,.35);
+    border-radius: 6px; padding: 3px 10px; cursor: pointer; font-size: 12px; }
+  #tip { position: fixed; left: 14px; bottom: 16px; color: #6f83ad; font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="wrap"></div>
+<div id="divider"></div>
+
+<div id="hud">
+  <div><b>全局态势（米）</b></div>
+  <div class="dim">导弹 300 m/s 直指原点 · 无人机 t=0 位置</div>
+</div>
+<div id="hudR">
+  <div><b>目标附近（真实米数）</b></div>
+  <div class="dim">真目标 半径 7 / 高 10 · 假目标在原点</div>
+</div>
+
+<div id="panel">
+  <h3>来袭导弹</h3>
+  <table id="mtab"></table>
+  <h3 style="margin-top:8px">无人机</h3>
+  <table id="utab"></table>
+</div>
+
+<div id="timebar">
+  <div class="row">
+    <span>t =</span>
+    <input id="tslider" type="range" min="0" max="70" step="0.1" value="0" />
+    <span id="tval">0.0 s</span>
+    <button id="play">播放</button>
+    <button id="reset">复位</button>
+  </div>
+</div>
+<div id="tip">拖拽旋转 · 滚轮缩放 · 空格播放</div>
+
+<script src="./vendor/three.min.js"></script>
+<script>
+
+const MISSILES = [
+  { name: 'M1', p: [20000, 0, 2000] },
+  { name: 'M2', p: [19000, 600, 2100] },
+  { name: 'M3', p: [18000, -600, 1900] },
+];
+const DRONES = [
+  { name: 'FY1', p: [17800, 0, 1800] },
+  { name: 'FY2', p: [12000, 1400, 1400] },
+  { name: 'FY3', p: [6000, -3000, 700] },
+  { name: 'FY4', p: [11000, 2000, 1800] },
+  { name: 'FY5', p: [13000, -2000, 1300] },
+];
+const V_M = 300, TR = 7, TH = 10;
+/* 题目 (x,y,z)：xy 水平、z 竖直；Three.js 是 y 朝上 → 映射 (x,z,y) */
+const V = (p) => new THREE.Vector3(p[0], p[2], p[1]);
+
+/* ---------- renderer ---------- */
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.setScissorTest(true);
+document.getElementById('wrap').appendChild(renderer.domElement);
+
+function baseScene(fogNear, fogFar) {
+  const s = new THREE.Scene();
+  s.background = new THREE.Color(0x0a0e17);
+  s.fog = new THREE.Fog(0x0a0e17, fogNear, fogFar);
+  s.add(new THREE.AmbientLight(0xffffff, 1.0));
+  const d = new THREE.DirectionalLight(0xffffff, 1.1);
+  d.position.set(0.6, 1, 0.4);
+  s.add(d);
+  return s;
+}
+const sceneL = baseScene(60000, 160000);
+const sceneR = baseScene(400, 3000);
+
+/* ---------- 文字标签 ---------- */
+function makeLabel(text, color, worldHeight) {
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 128;
+  const g = c.getContext('2d');
+  g.font = 'bold 76px "Microsoft YaHei", sans-serif';
+  g.fillStyle = color; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(text, 256, 64);
+  const tex = new THREE.CanvasTexture(c);
+  tex.minFilter = THREE.LinearFilter;
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  sp.scale.set(worldHeight * 4, worldHeight, 1);
+  return sp;
+}
+
+/* ---------- 左：全局 ---------- */
+{
+  const grid = new THREE.GridHelper(48000, 24, 0x1b2740, 0x131b2c);
+  sceneL.add(grid);
+
+  const fake = new THREE.Mesh(new THREE.OctahedronGeometry(260),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0x445577 }));
+  sceneL.add(fake);
+  const fl = makeLabel('假目标', '#ffffff', 900); fl.position.set(0, 900, 0); sceneL.add(fl);
+
+  // 真目标（全局里几乎看不见，这是事实）
+  const cyl = new THREE.Mesh(new THREE.CylinderGeometry(TR, TR, TH, 24),
+    new THREE.MeshStandardMaterial({ color: 0xffd166, emissive: 0x664400 }));
+  cyl.position.set(0, TH / 2, 200);
+  sceneL.add(cyl);
+}
+
+const missileMeshes = [];
+for (const m of MISSILES) {
+  const start = V(m.p);
+  const dir = start.clone().normalize().negate();
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(300, 16, 16),
+    new THREE.MeshStandardMaterial({ color: 0xff5555, emissive: 0x771111 }));
+  sceneL.add(mesh);
+  const line = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([start, new THREE.Vector3(0, 0, 0)]),
+    new THREE.LineBasicMaterial({ color: 0xff5555, transparent: true, opacity: .3 }));
+  sceneL.add(line);
+  const lb = makeLabel(m.name, '#ff9999', 800);
+  sceneL.add(lb);
+  missileMeshes.push({ start, dir, mesh, lb });
+}
+
+for (const d of DRONES) {
+  const mesh = new THREE.Mesh(new THREE.ConeGeometry(220, 620, 4),
+    new THREE.MeshStandardMaterial({ color: 0x5aa9ff, emissive: 0x123a66 }));
+  mesh.position.copy(V(d.p));
+  sceneL.add(mesh);
+  const lb = makeLabel(d.name, '#8ec5ff', 800);
+  lb.position.copy(V(d.p)).add(new THREE.Vector3(0, 1100, 0));
+  sceneL.add(lb);
+}
+
+/* ---------- 右：目标附近（真实米数，只拍局部） ---------- */
+{
+  const gridR = new THREE.GridHelper(600, 12, 0x1b2740, 0x131b2c);
+  sceneR.add(gridR);
+
+  const fakeR = new THREE.Mesh(new THREE.OctahedronGeometry(4),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0x445577 }));
+  sceneR.add(fakeR);
+  const flR = makeLabel('假目标', '#ffffff', 14); flR.position.set(0, 16, 0); sceneR.add(flR);
+
+  const cylR = new THREE.Mesh(new THREE.CylinderGeometry(TR, TR, TH, 48),
+    new THREE.MeshStandardMaterial({ color: 0xffd166, emissive: 0x6b4700, roughness: .45 }));
+  cylR.position.set(0, TH / 2, 200);
+  sceneR.add(cylR);
+
+  const tlR = makeLabel('真目标', '#ffd166', 16);
+  tlR.position.set(0, TH + 26, 200);
+  sceneR.add(tlR);
+
+  // 半径 10 的虚线圈：烟幕有效半径的参考
+  const ring = new THREE.Mesh(new THREE.RingGeometry(9.8, 10, 64),
+    new THREE.MeshBasicMaterial({ color: 0x6bb5ff, transparent: true, opacity: .35, side: THREE.DoubleSide }));
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.set(0, TH / 2, 200);
+  sceneR.add(ring);
+}
+
+/* ---------- 相机 + 轨道 ---------- */
+const camL = new THREE.PerspectiveCamera(48, 1, 10, 400000);
+const camR = new THREE.PerspectiveCamera(45, 1, 0.1, 4000);
+const orbit = { theta: 1.15, phi: 1.05, drag: false, x: 0, y: 0 };
+let distL = 42000, distR = 780;
+
+const targetL = new THREE.Vector3(9500, 900, 0);
+const targetR = new THREE.Vector3(0, TH / 2, 200);
+
+function placeCam(cam, target, dist) {
+  cam.position.set(
+    target.x + dist * Math.sin(orbit.phi) * Math.cos(orbit.theta),
+    target.y + dist * Math.cos(orbit.phi),
+    target.z + dist * Math.sin(orbit.phi) * Math.sin(orbit.theta)
+  );
+  cam.lookAt(target);
+}
+
+const cv = renderer.domElement;
+cv.addEventListener('pointerdown', e => { orbit.drag = true; orbit.x = e.clientX; orbit.y = e.clientY; });
+addEventListener('pointerup', () => { orbit.drag = false; });
+addEventListener('pointermove', e => {
+  if (!orbit.drag) return;
+  orbit.theta -= (e.clientX - orbit.x) * 0.007;
+  orbit.phi = Math.max(0.2, Math.min(1.45, orbit.phi - (e.clientY - orbit.y) * 0.005));
+  orbit.x = e.clientX; orbit.y = e.clientY;
+});
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  const f = e.deltaY > 0 ? 1.12 : 0.89;
+  distL = Math.max(3000, Math.min(120000, distL * f));
+  distR = Math.max(60, Math.min(3000, distR * f));
+}, { passive: false });
+
+/* ---------- 时间 ---------- */
+const slider = document.getElementById('tslider');
+const tval = document.getElementById('tval');
+const btnPlay = document.getElementById('play');
+const btnReset = document.getElementById('reset');
+let t = 0, playing = false, last = 0;
+
+function applyTime(tn) {
+  for (const m of missileMeshes) {
+    const len = m.start.length();
+    const trav = Math.min(V_M * tn, len);
+    const pos = m.start.clone().addScaledVector(m.dir, trav);
+    m.mesh.position.copy(pos);
+    m.lb.position.copy(pos).add(new THREE.Vector3(0, 1200, 0));
+  }
+  tval.textContent = tn.toFixed(1) + ' s';
+}
+
+/* ---------- 表 ---------- */
+{
+  const mt = document.getElementById('mtab'), ut = document.getElementById('utab');
+  for (const m of MISSILES) {
+    const L = Math.hypot(...m.p);
+    mt.innerHTML += `<tr><td class="m">${m.name}</td><td>${m.p.join(', ')}</td></tr>`
+      + `<tr><td></td><td class="dim">距原点 ${L.toFixed(0)} m · 飞 ${(L / V_M).toFixed(1)} s</td></tr>`;
+  }
+  for (const d of DRONES) {
+    ut.innerHTML += `<tr><td class="u">${d.name}</td><td>${d.p.join(', ')}</td></tr>`
+      + `<tr><td></td><td class="dim">距原点 ${Math.hypot(...d.p).toFixed(0)} m</td></tr>`;
+  }
+}
+
+/* ---------- 循环 ---------- */
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  const w = innerWidth / 2, h = innerHeight;
+  camL.aspect = w / h; camL.updateProjectionMatrix();
+  camR.aspect = w / h; camR.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+applyTime(0);
+
+function loop(now) {
+  if (playing) {
+    if (!last) last = now;
+    t = Math.min(70, t + (now - last) / 1000);
+    last = now;
+    slider.value = t; applyTime(t);
+    if (t >= 70) { playing = false; btnPlay.textContent = '播放'; }
+  } else {
+    last = 0;
+  }
+  placeCam(camL, targetL, distL);
+  placeCam(camR, targetR, distR);
+
+  const w = innerWidth / 2, h = innerHeight;
+  renderer.setViewport(0, 0, w, h);
+  renderer.setScissor(0, 0, w, h);
+  renderer.render(sceneL, camL);
+
+  renderer.setViewport(w, 0, w, h);
+  renderer.setScissor(w, 0, w, h);
+  renderer.render(sceneR, camR);
+
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+slider.addEventListener('input', () => { t = parseFloat(slider.value); applyTime(t); });
+btnPlay.addEventListener('click', () => {
+  playing = !playing; last = 0;
+  btnPlay.textContent = playing ? '暂停' : '播放';
+});
+btnReset.addEventListener('click', () => {
+  t = 0; slider.value = 0; applyTime(0); playing = false; btnPlay.textContent = '播放';
+});
+addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); btnPlay.click(); } });
+</script>
+</body>
+</html>
